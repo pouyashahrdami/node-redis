@@ -173,6 +173,8 @@ interface CommandWaitingForReply {
   /** Already rejected; a sent command keeps its read-queue place until its reply. */
   rejected?: boolean;
   channelsCounter: number | undefined;
+  /** On a `SUNSUBSCRIBE`: decides which `sunsubscribe` pushes are its replies. */
+  isShardedUnsubscribeReply?: PubSubCommand['isShardedUnsubscribeReply'];
   typeMapping: TypeMapping | undefined;
 }
 
@@ -337,12 +339,20 @@ export default class RedisCommandsQueue {
     if (this.#pubSub.handleMessageReply(push)) return true;
 
     const isShardedUnsubscribe = PubSub.isShardedUnsubscribe(push);
-    if (isShardedUnsubscribe && !this.#waitingForReply.length) {
-      const channel = push[1].toString();
-      this.#onShardedChannelMoved(
-        channel,
-        this.#pubSub.removeShardedListeners(channel),
-      );
+    // The server also sends `sunsubscribe` on its own when a slot moves away, and any
+    // command can be in flight then. Only a `SUNSUBSCRIBE` may take it as its reply.
+    if (
+      isShardedUnsubscribe &&
+      !this.#waitingForReply.head?.value.isShardedUnsubscribeReply?.(push)
+    ) {
+      // A `SUNSUBSCRIBE` without channels that had nothing left to unsubscribe, because
+      // the pushes for a moved slot already settled it.
+      if (push[1] === null) return true;
+
+      const channel = push[1].toString(),
+        listeners = this.#pubSub.removeShardedListeners(channel);
+      // no listeners: an `sUnsubscribe` that raced the move already removed them
+      if (listeners) this.#onShardedChannelMoved(channel, listeners);
       return true;
     } else if (isShardedUnsubscribe || PubSub.isStatusReply(push)) {
       const head = this.#waitingForReply.head!.value;
@@ -721,6 +731,7 @@ export default class RedisCommandsQueue {
             }
           },
           channelsCounter: command.channelsCounter,
+          isShardedUnsubscribeReply: command.isShardedUnsubscribeReply,
           typeMapping: PUSH_TYPE_MAPPING,
         },
         asap,

@@ -52,9 +52,12 @@ export type PubSubCommand = (
     /**
      * True when a teardown carried this command's intent to another client
      * (multi-db move): the wire rejection is then a SUCCESS for the caller —
-     * the subscription change lives on, on the adopting member.
+     * the subscription change lives on, on the adopting member. Also true when
+     * slot moves already removed everything a `SUNSUBSCRIBE` had to remove.
      */
     carried?: () => boolean;
+    /** `SUNSUBSCRIBE` only: whether a `sunsubscribe` push is a reply to this command. */
+    isShardedUnsubscribeReply?: (push: Array<Buffer>) => boolean;
   }
 );
 
@@ -128,6 +131,16 @@ export class PubSub {
     /** unsubscribes only: the entries this op flagged `unsubscribing` */
     flagged?: Set<ChannelListeners>;
   }>();
+
+  /**
+   * The {@link #pendingOps} that are sharded unsubscribes, by channel, or under
+   * `undefined` when without channels. A slot moves its channels one by one, so
+   * searching all the pending ops for each of them would be quadratic.
+   */
+  readonly #shardedUnsubscribes = new Map<string | undefined, Set<{
+    /** removes from the listeners of a moved channel what the reply would */
+    applyToMoved: (listeners: ChannelListeners) => void;
+  }>>();
 
   #isActive = false;
 
@@ -326,7 +339,8 @@ export class PubSub {
           for (const channel of channelsArray) {
             listeners.delete(channel);
           }
-        }
+        },
+        channelsArray
       );
     }
 
@@ -379,31 +393,73 @@ export class PubSub {
             listeners.delete(channel);
           }
         }
-      }
+      },
+      channelsArray,
+      listener,
+      returnBuffers
     );
   }
 
-  #unsubscribeCommand(
+  #unsubscribeCommand<T extends boolean>(
     type: PubSubType,
     args: Array<RedisArgument>,
     channelsCounter: number,
     flagged: Set<ChannelListeners>,
-    removeListeners: (listeners: PubSubTypeListeners) => void
+    removeListeners: (listeners: PubSubTypeListeners) => void,
+    channels?: Array<string>,
+    listener?: PubSubListener<T>,
+    returnBuffers?: T
   ) {
     // flag what the reply will delete, so a re-subscribe before the reply
     // lands sends SUBSCRIBE instead of joining an entry about to go away
     for (const sets of flagged) sets.unsubscribing = true;
+    let moved = false;
     const pending = {
       applyTo: (snapshot: PubSubListeners) => removeListeners(snapshot[type]),
       carried: false,
-      flagged
+      flagged,
+      applyToMoved: (listeners: ChannelListeners) => {
+        moved = true;
+        // the entry belongs to the new owner's client now
+        flagged.delete(listeners);
+        if (listener) {
+          PubSub.#listenersSet(listeners, returnBuffers).delete(listener);
+        } else {
+          listeners.buffers.clear();
+          listeners.strings.clear();
+        }
+      }
     };
     this.#pendingOps.add(pending);
+    // a copy, because the caller may change the array before the reply lands
+    const keys = type === PUBSUB_TYPE.SHARDED ? channels?.slice() ?? [undefined] : [];
+    for (const key of keys) {
+      const ops = this.#shardedUnsubscribes.get(key);
+      if (ops) ops.add(pending);
+      else this.#shardedUnsubscribes.set(key, new Set([pending]));
+    }
+    const settle = () => {
+      this.#pendingOps.delete(pending);
+      for (const key of keys) {
+        const ops = this.#shardedUnsubscribes.get(key);
+        if (ops?.delete(pending) && ops.size === 0) this.#shardedUnsubscribes.delete(key);
+      }
+    };
+    const hasListenersLeft = () => {
+      const subscribed = this.listeners[type];
+      return channels ?
+        keys.some(key => {
+          const sets = subscribed.get(key!);
+          return sets && (!listener || PubSub.#listenersSet(sets, returnBuffers).has(listener));
+        }) :
+        subscribed.size !== 0;
+    };
+    let echoedChannels: Set<string> | undefined;
     return {
       args,
       channelsCounter,
       resolve: () => {
-        this.#pendingOps.delete(pending);
+        settle();
         // a move already applied this removal to the extracted snapshot —
         // the live maps are fresh, nothing left to remove here
         if (!pending.carried) removeListeners(this.listeners[type]);
@@ -414,7 +470,10 @@ export class PubSub {
         // legitimately stays subscribed, so drop the pending entry WITHOUT
         // applying its removal — otherwise a later removeAllListeners would
         // replay this stale removal and drop a still-live subscription
-        this.#pendingOps.delete(pending);
+        settle();
+        // slot moves already removed everything this command had to remove; when
+        // they removed only a part, it fails and the rest stays subscribed
+        if (moved && !hasListenersLeft()) pending.carried = true;
         // the channel stays, so lift the flag — unless another in-flight
         // unsubscribe still deletes the entry. A carried op's entries belong
         // to the adopting client now.
@@ -427,7 +486,16 @@ export class PubSub {
       },
       // a carried removal took effect on the snapshot, so the teardown's
       // rejection of the wire command is a success for the caller
-      carried: () => pending.carried
+      carried: () => pending.carried,
+      isShardedUnsubscribeReply: type === PUBSUB_TYPE.SHARDED ?
+        push => {
+          // without channels, it is answered with every subscribed channel
+          if (args.length === 1) return true;
+          // built on the first push, from the names as the server sends them back
+          echoedChannels ??= new Set(args.slice(1).map(channel => Buffer.from(channel as string).toString()));
+          return echoedChannels.has(push[1]?.toString());
+        } :
+        undefined
     } satisfies PubSubCommand;
   }
 
@@ -528,11 +596,22 @@ export class PubSub {
     return false;
   }
 
-  removeShardedListeners(channel: string): ChannelListeners {
-    const listeners = this.listeners[PUBSUB_TYPE.SHARDED].get(channel)!;
+  removeShardedListeners(channel: string): ChannelListeners | undefined {
+    const listeners = this.listeners[PUBSUB_TYPE.SHARDED].get(channel);
     this.listeners[PUBSUB_TYPE.SHARDED].delete(channel);
     this.#updateIsActive();
-    return listeners;
+    if (!listeners) return;
+
+    // apply the unsubscribes that still wait for their reply, or the new owner
+    // of the slot would subscribe to a channel the caller is leaving
+    for (const key of [channel, undefined]) {
+      for (const pending of this.#shardedUnsubscribes.get(key) ?? []) {
+        pending.applyToMoved(listeners);
+      }
+    }
+    listeners.unsubscribing = false;
+
+    return listeners.buffers.size || listeners.strings.size ? listeners : undefined;
   }
 
   removeAllListeners() {
@@ -549,6 +628,7 @@ export class PubSub {
       pending.applyTo(result);
     }
     this.#pendingOps.clear();
+    this.#shardedUnsubscribes.clear();
 
     // the adopting client sends a fresh SUBSCRIBE for every moved channel; a
     // stale flag from a failed unsubscribe would make it re-subscribe later
